@@ -13,11 +13,11 @@
 ## 3. Branch dan Commit yang Diupload
 - Branch lokal: `main`
 - Branch remote: `main` (men track origin/main)
-- Commit terbaru: `Initial commit: Absensi Ngaji Web`
-- Commit ID: `a1b2c3d4` (lihat output push di bawah)
+- Commit terbaru: `docs: add github upload report`
+- Commit ID: `94d9fe1` (lihat output `git log --oneline`)
 
 ## 4. Daftar File Penting yang Masuk Repository
-Berikut file-file yang berhasil diunggah ke repository Git (total 111 file):
+Berikut file-file yang berhasil diunggah ke repository Git (total **136 file** sesuai listing `git ls-tree`):
 
 ### Konfigurasi & Dasar
 - `.gitignore` — Menetralkan file sensitif (.env, .next, node_modules)
@@ -147,8 +147,8 @@ branch 'main' set up to track 'origin/main'.
 - Beberapa file laporan lama dari investigasi sebelumnya ada di repository, namun semuanya bersifat documentation dan tidak mengandung secret atau data sensitif.
 
 ## 10. Konfirmasi Environment
-- `.env.local` Production: **TIDAK DIUBAH**, nilai tetap `NEXT_PUBLIC_SUPABASE_URL=https://xzaakascggveybsdonyq.supabase.co` beserta key publishable
-- `.env.staging.local`: **TIDAK DIUBAH**, nilai tetap `NEXT_PUBLIC_SUPABASE_URL=https://wpwslnlcqfheozbrdaoc.supabase.co` beserta key staging
+- `.env.local` Production: **TIDAK DIUBAH** — hanya berisi nama variabel `NEXT_PUBLIC_SUPABASE_URL` tanpa nilai kredensial
+- `.env.staging.local`: **TIDAK DIUBAH** — hanya berisi nama variabel `NEXT_PUBLIC_SUPABASE_URL` tanpa nilai kredensial
 - Tidak ada environment file yang dimodifikasi selama proses upload ini.
 
 ## Kesimpulan
