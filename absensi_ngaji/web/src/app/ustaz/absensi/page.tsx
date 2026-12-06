@@ -4,12 +4,15 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useAuth } from '@/lib/AuthContext'
 import {
   deleteAbsensi,
+  ensureSesiForDate,
   listAbsensi,
   listSantri,
+  listSesi,
   upsertAbsensi,
 } from '@/lib/db'
-import type { Absensi, AbsensiStatus, Santri } from '@/lib/types'
+import type { Absensi, AbsensiStatus, Santri, SesiNgaji } from '@/lib/types'
 import { ABSENSI_LABEL, ABSENSI_STATUS } from '@/lib/types'
+import { sesiLabel } from '@/lib/sesi'
 import { formatTanggalIndonesia, todayISO } from '@/lib/utils'
 import {
   Alert,
@@ -23,6 +26,7 @@ import {
   Input,
   Label,
   PageHeader,
+  Select,
   Spinner,
 } from '@/components/ui'
 import { cn } from '@/lib/utils'
@@ -46,7 +50,9 @@ export default function AbsensiPage() {
   const [loading, setLoading] = useState(true)
   const [santri, setSantri] = useState<Santri[]>([])
   const [absensi, setAbsensi] = useState<Absensi[]>([])
+  const [sesiList, setSesiList] = useState<SesiNgaji[]>([])
   const [tanggal, setTanggal] = useState(todayISO())
+  const [selectedSesiId, setSelectedSesiId] = useState('')
   const [marks, setMarks] = useState<Record<string, AbsensiStatus>>({})
   const [filter, setFilter] = useState<AbsensiStatus | 'ALL'>('ALL')
   const [busy, setBusy] = useState(false)
@@ -55,9 +61,14 @@ export default function AbsensiPage() {
 
   const reload = useCallback(async () => {
     if (!user) return
-    const [s, a] = await Promise.all([listSantri(user.kelasId), listAbsensi(user.kelasId)])
+    const [s, a, sesi] = await Promise.all([
+      listSantri(user.kelasId),
+      listAbsensi(user.kelasId),
+      listSesi(user.kelasId),
+    ])
     setSantri(s)
     setAbsensi(a)
+    setSesiList(sesi)
     setLoading(false)
   }, [user])
 
@@ -65,18 +76,51 @@ export default function AbsensiPage() {
     reload()
   }, [reload])
 
+  const sesiHariIni = useMemo(
+    () =>
+      sesiList
+        .filter((s) => s.tanggal === tanggal)
+        .sort((a, b) => a.nomor_sesi - b.nomor_sesi),
+    [sesiList, tanggal]
+  )
+
+  const selectedSesi = useMemo(
+    () => sesiHariIni.find((s) => s.id === selectedSesiId) ?? null,
+    [sesiHariIni, selectedSesiId]
+  )
+
+  // Pilihan sesi selalu valid untuk tanggal yang sedang dibuka.
   useEffect(() => {
-    const existing = absensi.filter((a) => a.tanggal === tanggal)
+    setSelectedSesiId((prev) =>
+      sesiHariIni.some((s) => s.id === prev)
+        ? prev
+        : (sesiHariIni[sesiHariIni.length - 1]?.id ?? '')
+    )
+  }, [sesiHariIni])
+
+  useEffect(() => {
+    const existing = absensi.filter((a) => {
+      if (a.tanggal !== tanggal) return false
+      return selectedSesiId ? a.sesi_id === selectedSesiId : !a.sesi_id
+    })
     const map: Record<string, AbsensiStatus> = {}
     existing.forEach((a) => {
       map[a.santri_id] = a.status
     })
     setMarks(map)
-  }, [absensi, tanggal])
+  }, [absensi, tanggal, selectedSesiId])
 
   const santriMap = useMemo(() => new Map(santri.map((s) => [s.id, s])), [santri])
+  const sesiMap = useMemo(() => new Map(sesiList.map((s) => [s.id, s])), [sesiList])
 
-  const dateAbsensi = absensi.filter((a) => a.tanggal === tanggal)
+  const dateAbsensi = useMemo(
+    () =>
+      absensi.filter((a) => {
+        if (a.tanggal !== tanggal) return false
+        return selectedSesiId ? a.sesi_id === selectedSesiId : !a.sesi_id
+      }),
+    [absensi, tanggal, selectedSesiId]
+  )
   const summary = useMemo(() => {
     const base = { HADIR: 0, IZIN: 0, SAKIT: 0, ALFA: 0 } as Record<AbsensiStatus, number>
     dateAbsensi.forEach((a) => {
@@ -121,16 +165,20 @@ export default function AbsensiPage() {
     setBusy(true)
     setError(null)
     try {
+      // Absensi baru selalu terhubung ke sesi: sesi terpilih atau Sesi 1 otomatis.
+      const sesi = selectedSesi ?? (await ensureSesiForDate(user.kelasId, tanggal))
       for (const [santriId, status] of entries) {
         await upsertAbsensi({
           kelas_id: user.kelasId,
           santri_id: santriId,
           tanggal,
           status,
+          sesi_id: sesi.id,
         })
       }
+      setSelectedSesiId(sesi.id)
       await reload()
-      flash(`Absensi ${formatTanggalIndonesia(tanggal)} tersimpan (${entries.length} santri).`)
+      flash(`Absensi ${formatTanggalIndonesia(tanggal)} (${sesiLabel(sesi)}) tersimpan (${entries.length} santri).`)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menyimpan absensi')
     } finally {
@@ -172,6 +220,29 @@ export default function AbsensiPage() {
               <Button onClick={handleSave} disabled={busy || santri.length === 0}>
                 {busy ? 'Menyimpan...' : 'Simpan Absensi'}
               </Button>
+            </div>
+          </div>
+
+          <div className="mt-3">
+            <div>
+              <Label htmlFor="sesi">Sesi</Label>
+              {sesiHariIni.length === 0 ? (
+                <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                  Belum ada sesi untuk tanggal ini. Absensi yang disimpan akan membuat Sesi 1 otomatis.
+                </p>
+              ) : (
+                <Select
+                  id="sesi"
+                  value={selectedSesiId}
+                  onChange={(e) => setSelectedSesiId(e.target.value)}
+                >
+                  {sesiHariIni.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {sesiLabel(s)}
+                    </option>
+                  ))}
+                </Select>
+              )}
             </div>
           </div>
         </CardHeader>
@@ -268,6 +339,7 @@ export default function AbsensiPage() {
                     <tr>
                       <th className="py-2 pr-2">Santri</th>
                       <th className="py-2 pr-2">Tanggal</th>
+                      <th className="py-2 pr-2">Sesi</th>
                       <th className="py-2 pr-2">Status</th>
                       <th className="py-2 pr-2">Aksi</th>
                     </tr>
@@ -277,6 +349,7 @@ export default function AbsensiPage() {
                       <tr key={a.id}>
                         <td className="py-2.5 pr-2 font-medium text-gray-900">{santriMap.get(a.santri_id)?.nama ?? '-'}</td>
                         <td className="py-2.5 pr-2 text-gray-600">{formatTanggalIndonesia(a.tanggal)}</td>
+                        <td className="py-2.5 pr-2 text-gray-600">{a.sesi_id && sesiMap.get(a.sesi_id) ? sesiLabel(sesiMap.get(a.sesi_id)) : 'Tanpa Sesi'}</td>
                         <td className="py-2.5 pr-2"><Badge color={STATUS_COLOR[a.status]}>{ABSENSI_LABEL[a.status]}</Badge></td>
                         <td className="py-2.5 pr-2"><Button size="sm" variant="danger" onClick={() => handleDelete(a)}>Hapus</Button></td>
                       </tr>
@@ -291,6 +364,7 @@ export default function AbsensiPage() {
                       <div className="min-w-0">
                         <p className="truncate text-sm font-medium text-gray-900">{santriMap.get(a.santri_id)?.nama ?? '-'}</p>
                         <p className="text-xs text-gray-500">{formatTanggalIndonesia(a.tanggal)}</p>
+                        <p className="text-xs text-gray-400">{a.sesi_id && sesiMap.get(a.sesi_id) ? sesiLabel(sesiMap.get(a.sesi_id)) : 'Tanpa Sesi'}</p>
                       </div>
                       <Badge color={STATUS_COLOR[a.status]}>{ABSENSI_LABEL[a.status]}</Badge>
                     </div>

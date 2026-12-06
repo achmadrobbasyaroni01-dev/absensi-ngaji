@@ -54,6 +54,21 @@ export interface Santri {
   deleted_at?: string
 }
 
+/**
+ * Sesi kegiatan ngaji pada satu tanggal.
+ * Satu tanggal boleh memiliki banyak sesi (Sesi 1, 2, 3, ...).
+ * `id` adalah ID stabil perangkat (dipakai sebagai `client_id` di cloud).
+ */
+export interface SesiNgaji {
+  id: string
+  kelas_id: string
+  tanggal: string
+  nomor_sesi: number
+  keterangan: string
+  created_at: string
+  updated_at: string
+}
+
 export interface Absensi {
   id: string
   kelas_id: string
@@ -62,6 +77,8 @@ export interface Absensi {
   status: AbsensiStatus
   catatan?: string
   created_at: string
+  /** Sesi kegiatan pemilik catatan. Data lama tanpa sesi tetap dibaca. */
+  sesi_id?: string
 }
 
 export interface Hafalan {
@@ -76,6 +93,8 @@ export interface Hafalan {
   penilaian: Penilaian
   catatan?: string
   created_at: string
+  /** Sesi kegiatan pemilik catatan. Data lama tanpa sesi tetap dibaca. */
+  sesi_id?: string
 }
 
 export interface Target {
@@ -90,7 +109,7 @@ export interface Target {
 
 export interface OutboxItem {
   id?: number
-  entity_type: 'users' | 'kelas' | 'santri' | 'absensi' | 'hafalan' | 'target'
+  entity_type: 'users' | 'kelas' | 'santri' | 'sesi' | 'absensi' | 'hafalan' | 'target'
   entity_id: string
   operation: Operation
   payload: unknown

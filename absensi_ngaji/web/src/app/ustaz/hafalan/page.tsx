@@ -6,11 +6,14 @@ import {
   countUniqueAyat,
   createHafalan,
   deleteHafalan,
+  ensureSesiForDate,
   listHafalan,
   listSantri,
+  listSesi,
 } from '@/lib/db'
-import type { Hafalan, Penilaian, Santri } from '@/lib/types'
+import type { Hafalan, Penilaian, Santri, SesiNgaji } from '@/lib/types'
 import { PENILAIAN_LABEL } from '@/lib/types'
+import { sesiLabel } from '@/lib/sesi'
 import { formatTanggalIndonesia, todayISO } from '@/lib/utils'
 import {
   Alert,
@@ -63,6 +66,8 @@ export default function HafalanPage() {
   const [loading, setLoading] = useState(true)
   const [santri, setSantri] = useState<Santri[]>([])
   const [hafalan, setHafalan] = useState<Hafalan[]>([])
+  const [sesiList, setSesiList] = useState<SesiNgaji[]>([])
+  const [selectedSesiId, setSelectedSesiId] = useState('')
   const [form, setForm] = useState<FormState>(EMPTY)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -70,9 +75,14 @@ export default function HafalanPage() {
 
   const reload = useCallback(async () => {
     if (!user) return
-    const [s, h] = await Promise.all([listSantri(user.kelasId), listHafalan(user.kelasId)])
+    const [s, h, sesi] = await Promise.all([
+      listSantri(user.kelasId),
+      listHafalan(user.kelasId),
+      listSesi(user.kelasId),
+    ])
     setSantri(s)
     setHafalan(h)
+    setSesiList(sesi)
     setForm((prev) => ({ ...prev, santri_id: prev.santri_id || s[0]?.id || '' }))
     setLoading(false)
   }, [user])
@@ -82,6 +92,20 @@ export default function HafalanPage() {
   }, [reload])
 
   const santriMap = useMemo(() => new Map(santri.map((s) => [s.id, s])), [santri])
+  const sesiMap = useMemo(() => new Map(sesiList.map((s) => [s.id, s])), [sesiList])
+  const formSesi = useMemo(
+    () =>
+      sesiList
+        .filter((s) => s.tanggal === form.tanggal)
+        .sort((a, b) => a.nomor_sesi - b.nomor_sesi),
+    [sesiList, form.tanggal]
+  )
+
+  useEffect(() => {
+    setSelectedSesiId((prev) =>
+      formSesi.some((s) => s.id === prev) ? prev : (formSesi[formSesi.length - 1]?.id ?? '')
+    )
+  }, [formSesi])
   const unique = useMemo(() => countUniqueAyat(hafalan), [hafalan])
   const uniqueLancar = useMemo(() => countUniqueAyat(hafalan.filter((h) => h.penilaian === 'LANCAR')), [hafalan])
 
@@ -106,6 +130,10 @@ export default function HafalanPage() {
 
     setBusy(true)
     try {
+      // Setoran baru selalu terhubung ke sesi: sesi terpilih atau Sesi 1 otomatis.
+      const sesi =
+        formSesi.find((s) => s.id === selectedSesiId) ??
+        (await ensureSesiForDate(user.kelasId, form.tanggal))
       await createHafalan({
         kelas_id: user.kelasId,
         santri_id: form.santri_id,
@@ -116,7 +144,9 @@ export default function HafalanPage() {
         ayat_akhir: ayatAkhir,
         penilaian: form.penilaian,
         catatan: form.catatan.trim() || undefined,
+        sesi_id: sesi.id,
       })
+      setSelectedSesiId(sesi.id)
       setForm((prev) => ({ ...EMPTY, santri_id: prev.santri_id, tanggal: todayISO() }))
       await reload()
       flash('Setoran hafalan tersimpan')
@@ -193,6 +223,26 @@ export default function HafalanPage() {
                   <Input id="tanggal" type="date" value={form.tanggal} onChange={(e) => setForm((p) => ({ ...p, tanggal: e.target.value }))} required />
                 </div>
                 <div>
+                  <Label htmlFor="sesiHafalan">Sesi</Label>
+                  {formSesi.length === 0 ? (
+                    <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                      Belum ada sesi pada tanggal ini. Sesi 1 dibuat otomatis saat menyimpan.
+                    </p>
+                  ) : (
+                    <Select
+                      id="sesiHafalan"
+                      value={selectedSesiId}
+                      onChange={(e) => setSelectedSesiId(e.target.value)}
+                    >
+                      {formSesi.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {sesiLabel(s)}
+                        </option>
+                      ))}
+                    </Select>
+                  )}
+                </div>
+                <div>
                   <Label htmlFor="surah">Nama Surah</Label>
                   <Input id="surah" placeholder="Contoh: Al-Fatihah" value={form.nama_surah} onChange={(e) => setForm((p) => ({ ...p, nama_surah: e.target.value }))} required />
                 </div>
@@ -243,6 +293,7 @@ export default function HafalanPage() {
                       <tr>
                         <th className="py-2 pr-2">Santri</th>
                         <th className="py-2 pr-2">Tanggal</th>
+                        <th className="py-2 pr-2">Sesi</th>
                         <th className="py-2 pr-2">Surah</th>
                         <th className="py-2 pr-2">Ayat</th>
                         <th className="py-2 pr-2">Penilaian</th>
@@ -254,6 +305,7 @@ export default function HafalanPage() {
                         <tr key={h.id}>
                           <td className="py-2.5 pr-2 font-medium text-gray-900">{santriMap.get(h.santri_id)?.nama ?? '-'}</td>
                           <td className="py-2.5 pr-2 text-gray-600">{formatTanggalIndonesia(h.tanggal)}</td>
+                          <td className="py-2.5 pr-2 text-gray-600">{h.sesi_id && sesiMap.get(h.sesi_id) ? sesiLabel(sesiMap.get(h.sesi_id)) : 'Tanpa Sesi'}</td>
                           <td className="py-2.5 pr-2 text-gray-600">{h.nama_surah}</td>
                           <td className="py-2.5 pr-2 text-gray-600">J{h.juz} · {h.ayat_awal}-{h.ayat_akhir}</td>
                           <td className="py-2.5 pr-2"><Badge color={PENILAIAN_COLOR[h.penilaian]}>{PENILAIAN_LABEL[h.penilaian]}</Badge></td>
@@ -271,6 +323,7 @@ export default function HafalanPage() {
                           <p className="truncate text-sm font-medium text-gray-900">{santriMap.get(h.santri_id)?.nama ?? '-'}</p>
                           <p className="text-xs text-gray-500">{h.nama_surah} · Juz {h.juz} · Ayat {h.ayat_awal}-{h.ayat_akhir}</p>
                           <p className="text-xs text-gray-400">{formatTanggalIndonesia(h.tanggal)}</p>
+                          <p className="text-xs text-gray-400">{h.sesi_id && sesiMap.get(h.sesi_id) ? sesiLabel(sesiMap.get(h.sesi_id)) : 'Tanpa Sesi'}</p>
                         </div>
                         <Badge color={PENILAIAN_COLOR[h.penilaian]}>{PENILAIAN_LABEL[h.penilaian]}</Badge>
                       </div>

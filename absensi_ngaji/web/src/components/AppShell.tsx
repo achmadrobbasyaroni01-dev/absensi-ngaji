@@ -12,7 +12,7 @@ import { useAuth } from '@/lib/AuthContext'
 import { isSupabaseConfigured, isOnline as checkOnline, syncNow, SYNC_EVENT } from '@/lib/sync'
 import { listPendingOutbox } from '@/lib/db'
 import { cn } from '@/lib/utils'
-import { Spinner } from '@/components/ui'
+import { Button, Spinner } from '@/components/ui'
 
 interface NavItem {
   href: string
@@ -24,6 +24,7 @@ const NAV: NavItem[] = [
   { href: '/ustaz', label: 'Dashboard', icon: 'home' },
   { href: '/ustaz/santri', label: 'Santri', icon: 'users' },
   { href: '/ustaz/absensi', label: 'Absensi', icon: 'check' },
+  { href: '/ustaz/sesi', label: 'Sesi & Rekap', icon: 'calendar' },
   { href: '/ustaz/hafalan', label: 'Hafalan', icon: 'book' },
   { href: '/ustaz/target', label: 'Target', icon: 'target' },
   { href: '/ustaz/profil', label: 'Profil & Akun', icon: 'user' },
@@ -42,6 +43,7 @@ const ICONS = {
   home: 'M3 10.5 12 3l9 7.5M5 9.5V21h14V9.5',
   users: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm13 14v-2a4 4 0 0 0-3-3.87M16 3.13A4 4 0 0 1 16 11',
   check: 'M9 11l3 3 8-8M20 12v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9',
+  calendar: 'M8 2v4m8-4v4M3 10h18M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z',
   book: 'M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z',
   target: 'M12 2v3m0 14v3M2 12h3m14 0h3M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z',
   user: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z',
@@ -98,7 +100,7 @@ function NavLinks({ pathname, onNavigate }: { pathname: string; onNavigate?: () 
 }
 
 export default function AppShell({ children }: { children: ReactNode }) {
-  const { user, loading, logout } = useAuth()
+  const { user, loading, sessionPresent, authError, refresh, logout } = useAuth()
   const router = useRouter()
   const pathname = usePathname()
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -109,10 +111,12 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const [syncVersion, setSyncVersion] = useState(0)
 
   useEffect(() => {
-    if (!loading && !user) {
+    // Hanya arahkan ke login bila terbukti tidak ada sesi lokal.
+    // Sesi yang ada tetapi belum/gagal dipulihkan tidak boleh memicu redirect.
+    if (!loading && !user && !sessionPresent) {
       router.replace('/login')
     }
-  }, [loading, user, router])
+  }, [loading, user, sessionPresent, router])
 
   const refreshPending = useCallback(async (ownerId?: string | null) => {
     try {
@@ -170,6 +174,27 @@ export default function AppShell({ children }: { children: ReactNode }) {
     )
   }
   if (!user) {
+    if (sessionPresent) {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-gray-50 p-4">
+          <div className="w-full max-w-md rounded-xl border border-amber-200 bg-white p-5 shadow-sm">
+            <p className="text-base font-semibold text-gray-900">Sesi belum dapat dipulihkan</p>
+            <p className="mt-1 text-sm text-gray-600">
+              {authError ?? 'Sesi lokal ditemukan, tetapi data akun belum termuat.'}
+            </p>
+            <p className="mt-1 text-xs text-gray-500">
+              Data lokal tidak dihapus. Coba muat ulang sesi, atau keluar untuk masuk kembali.
+            </p>
+            <div className="mt-4 flex gap-2">
+              <Button onClick={() => void refresh()}>Coba Lagi</Button>
+              <Button variant="outline" onClick={logout}>
+                Keluar
+              </Button>
+            </div>
+          </div>
+        </div>
+      )
+    }
     return (
       <div className="flex min-h-screen items-center justify-center bg-gray-50">
         <Spinner label="Mengalihkan ke login..." />

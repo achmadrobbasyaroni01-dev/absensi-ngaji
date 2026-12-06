@@ -6,7 +6,8 @@
 import { jsPDF } from 'jspdf'
 import * as XLSX from '@e965/xlsx'
 import { downloadBlob, formatTanggalIndonesia, sanitizeFilename } from './utils'
-import type { Absensi, Hafalan, Santri, Target } from './types'
+import { sesiLabel } from './sesi'
+import type { Absensi, Hafalan, Santri, SesiNgaji, Target } from './types'
 import { ABSENSI_LABEL, PENILAIAN_LABEL } from './types'
 
 export interface ExportTable {
@@ -14,6 +15,29 @@ export interface ExportTable {
   subtitle?: string
   columns: string[]
   rows: string[][]
+}
+
+/** Satu sel CSV: kutip bila mengandung koma, kutip, atau baris baru (RFC 4180). */
+export function csvEscape(value: string | number | null | undefined): string {
+  const text = value === null || value === undefined ? '' : String(value)
+  if (/[",\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`
+  }
+  return text
+}
+
+export function rowsToCSV(rows: (string | number | null | undefined)[][]): string {
+  return rows.map((row) => row.map(csvEscape).join(',')).join('\r\n')
+}
+
+/**
+ * Unduh CSV UTF-8 dengan BOM agar Excel membaca huruf Indonesia dengan benar.
+ * Koma, tanda kutip, dan baris baru di dalam sel di-escape sesuai RFC 4180.
+ */
+export function exportToCSV(rows: (string | number | null | undefined)[][], filename: string): void {
+  const csv = `\uFEFF${rowsToCSV(rows)}`
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+  downloadBlob(blob, `${sanitizeFilename(filename)}.csv`)
 }
 
 export function exportToPDF(table: ExportTable, filename: string): void {
@@ -103,27 +127,41 @@ export function exportToExcel(table: ExportTable, filename: string): void {
 export function buildAbsensiTable(
   absensi: Absensi[],
   santriMap: Map<string, Santri>,
-  title = 'Laporan Absensi'
+  title = 'Laporan Absensi',
+  sesiMap?: Map<string, SesiNgaji>
 ): ExportTable {
+  const withSesi = sesiMap !== undefined
   const rows = absensi.map((a, i) => [
     String(i + 1),
     santriMap.get(a.santri_id)?.nama ?? '-',
     formatTanggalIndonesia(a.tanggal),
+    ...(withSesi
+      ? [a.sesi_id && sesiMap?.get(a.sesi_id) ? sesiLabel(sesiMap.get(a.sesi_id)) : 'Tanpa Sesi']
+      : []),
     ABSENSI_LABEL[a.status],
     a.catatan ?? '-',
   ])
-  return { title, columns: ['No', 'Santri', 'Tanggal', 'Status', 'Catatan'], rows }
+  return {
+    title,
+    columns: ['No', 'Santri', 'Tanggal', ...(withSesi ? ['Sesi'] : []), 'Status', 'Catatan'],
+    rows,
+  }
 }
 
 export function buildHafalanTable(
   hafalan: Hafalan[],
   santriMap: Map<string, Santri>,
-  title = 'Laporan Hafalan'
+  title = 'Laporan Hafalan',
+  sesiMap?: Map<string, SesiNgaji>
 ): ExportTable {
+  const withSesi = sesiMap !== undefined
   const rows = hafalan.map((h, i) => [
     String(i + 1),
     santriMap.get(h.santri_id)?.nama ?? '-',
     formatTanggalIndonesia(h.tanggal),
+    ...(withSesi
+      ? [h.sesi_id && sesiMap?.get(h.sesi_id) ? sesiLabel(sesiMap.get(h.sesi_id)) : 'Tanpa Sesi']
+      : []),
     h.nama_surah,
     String(h.juz),
     `${h.ayat_awal}-${h.ayat_akhir}`,
@@ -131,7 +169,7 @@ export function buildHafalanTable(
   ])
   return {
     title,
-    columns: ['No', 'Santri', 'Tanggal', 'Surah', 'Juz', 'Ayat', 'Penilaian'],
+    columns: ['No', 'Santri', 'Tanggal', ...(withSesi ? ['Sesi'] : []), 'Surah', 'Juz', 'Ayat', 'Penilaian'],
     rows,
   }
 }

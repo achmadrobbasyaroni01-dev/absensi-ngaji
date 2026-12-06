@@ -14,6 +14,7 @@ import type {
   Penilaian,
   Periode,
   Santri,
+  SesiNgaji,
   Target,
   UserRecord,
 } from './types'
@@ -22,6 +23,7 @@ export const STORE = {
   USERS: 'users',
   KELAS: 'kelas',
   SANTRI: 'santri',
+  SESI: 'sesi',
   ABSENSI: 'absensi',
   HAFALAN: 'hafalan',
   TARGET: 'target',
@@ -31,7 +33,8 @@ export const STORE = {
 export type StoreName = (typeof STORE)[keyof typeof STORE]
 
 const DB_NAME = 'absensi_ngaji_db'
-const DB_VERSION = 2
+// v3: menambah store `sesi` + memigrasikan absensi/hafalan lama ke sesi historis.
+const DB_VERSION = 3
 
 let dbPromise: Promise<IDBDatabase> | null = null
 
@@ -39,15 +42,46 @@ export function isBrowser(): boolean {
   return typeof window !== 'undefined' && typeof indexedDB !== 'undefined'
 }
 
+/**
+ * Batas aman agar loading tidak pernah menggantung tanpa akhir.
+ * Ini BUKAN mekanisme logout: sesi lokal tidak diubah saat database
+ * gagal dibuka; pengguna mendapat pesan error dan tombol Coba Lagi.
+ */
+const DB_OPEN_TIMEOUT_MS = 15_000
+
 export function openDB(): Promise<IDBDatabase> {
   if (!isBrowser()) {
     return Promise.reject(new Error('IndexedDB hanya tersedia di browser'))
   }
   if (dbPromise) return dbPromise
 
-  dbPromise = new Promise((resolve, reject) => {
+  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    let settled = false
+
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(watchdog)
+      fn()
+    }
+
+    const fail = (message: string) => {
+      finish(() => {
+        // Jangan simpan promise gagal: "Coba Lagi" harus bisa membuka ulang.
+        dbPromise = null
+        reject(new Error(message))
+      })
+    }
+
     const req = indexedDB.open(DB_NAME, DB_VERSION)
-    req.onupgradeneeded = () => {
+
+    const watchdog = setTimeout(() => {
+      fail(
+        'Pembukaan database lokal terlalu lama. Tutup tab aplikasi lain yang masih terbuka, lalu klik Coba Lagi.'
+      )
+    }, DB_OPEN_TIMEOUT_MS)
+
+    req.onupgradeneeded = (event) => {
       const db = req.result
       const create = (name: string, keyPath = 'id', autoIncrement = false) => {
         if (!db.objectStoreNames.contains(name)) {
@@ -57,15 +91,131 @@ export function openDB(): Promise<IDBDatabase> {
       create(STORE.USERS, 'username')
       create(STORE.KELAS)
       create(STORE.SANTRI)
+      create(STORE.SESI)
       create(STORE.ABSENSI)
       create(STORE.HAFALAN)
       create(STORE.TARGET)
       create(STORE.OUTBOX, 'id', true)
+
+      // Upgrade v2 -> v3: catatan lama tanpa sesi diberi sesi historis default
+      // (Sesi 1, keterangan kosong). Tidak ada data yang dihapus.
+      if (event.oldVersion < 3 && req.transaction) {
+        migrateLegacyRecordsToSesi(req.transaction)
+      }
     }
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error ?? new Error('Gagal membuka IndexedDB'))
+
+    // Upgrade menunggu koneksi versi lama (tab/jendela lain) ditutup.
+    // Tanpa handler ini request tidak pernah selesai -> "Memeriksa sesi" macet.
+    req.onblocked = () => {
+      fail(
+        'Database lokal sedang dipakai tab atau jendela aplikasi lain versi lama. Tutup tab tersebut, lalu klik Coba Lagi.'
+      )
+    }
+
+    req.onsuccess = () => {
+      const database = req.result
+      if (settled) {
+        // Permintaan sudah dilaporkan gagal (blocked/timeout): jangan bocorkan koneksi.
+        database.close()
+        return
+      }
+      settled = true
+      clearTimeout(watchdog)
+      // Tab lain ingin melakukan upgrade: lepaskan koneksi agar tidak deadlock.
+      database.onversionchange = () => {
+        database.close()
+        dbPromise = null
+      }
+      resolve(database)
+    }
+
+    req.onerror = () => {
+      finish(() => {
+        dbPromise = null
+        reject(req.error ?? new Error('Gagal membuka IndexedDB'))
+      })
+    }
   })
   return dbPromise
+}
+
+interface LegacyRecord {
+  id: string
+  kelas_id?: string
+  tanggal?: string
+  sesi_id?: string
+  created_at?: string
+}
+
+/**
+ * Migrasi data lokal lama ke model sesi. Dijalankan di dalam transaksi
+ * `versionchange` sehingga atomik: semua catatan lama mendapat `sesi_id`
+ * dari sesi historis yang dibuat deterministik per (kelas, tanggal).
+ * Keterangan sengaja dikosongkan karena tidak pernah tercatat sebelumnya.
+ */
+function migrateLegacyRecordsToSesi(tx: IDBTransaction): void {
+  const sesiStore = tx.objectStore(STORE.SESI)
+  const absStore = tx.objectStore(STORE.ABSENSI)
+  const hafStore = tx.objectStore(STORE.HAFALAN)
+  const groups = new Map<string, { id: string; kelas_id: string; tanggal: string; at: string }>()
+  const absRows: LegacyRecord[] = []
+  const hafRows: LegacyRecord[] = []
+  let remaining = 2
+
+  const collect = (row: LegacyRecord) => {
+    if (!row || !row.kelas_id || !row.tanggal || row.sesi_id) return
+    const key = `${row.kelas_id}|${row.tanggal}`
+    const at = row.created_at ?? new Date().toISOString()
+    const prev = groups.get(key)
+    if (!prev) {
+      groups.set(key, {
+        id: `legacy-${row.kelas_id}-${row.tanggal}`,
+        kelas_id: row.kelas_id,
+        tanggal: row.tanggal,
+        at,
+      })
+    } else if (at < prev.at) {
+      prev.at = at
+    }
+  }
+
+  const finish = () => {
+    remaining--
+    if (remaining > 0) return
+    for (const g of groups.values()) {
+      const sesi: SesiNgaji = {
+        id: g.id,
+        kelas_id: g.kelas_id,
+        tanggal: g.tanggal,
+        nomor_sesi: 1,
+        keterangan: '',
+        created_at: g.at,
+        updated_at: g.at,
+      }
+      sesiStore.put(sesi)
+    }
+    const rewrite = (store: IDBObjectStore, rows: LegacyRecord[]) => {
+      for (const row of rows) {
+        if (!row || !row.kelas_id || !row.tanggal || row.sesi_id) continue
+        store.put({ ...row, sesi_id: `legacy-${row.kelas_id}-${row.tanggal}` })
+      }
+    }
+    rewrite(absStore, absRows)
+    rewrite(hafStore, hafRows)
+  }
+
+  const absReq = absStore.getAll()
+  absReq.onsuccess = () => {
+    absRows.push(...(absReq.result as LegacyRecord[]))
+    absRows.forEach(collect)
+    finish()
+  }
+  const hafReq = hafStore.getAll()
+  hafReq.onsuccess = () => {
+    hafRows.push(...(hafReq.result as LegacyRecord[]))
+    hafRows.forEach(collect)
+    finish()
+  }
 }
 
 function withStore<T>(
@@ -325,7 +475,132 @@ export async function deleteSantri(id: string): Promise<void> {
   await enqueue('santri', id, 'update', updated)
 }
 
+// === Sesi Ngaji ===
+
+export async function listSesi(kelasId: string): Promise<SesiNgaji[]> {
+  const all = await db.getAll<SesiNgaji>(STORE.SESI)
+  return all
+    .filter((s) => s.kelas_id === kelasId)
+    .sort((a, b) => b.tanggal.localeCompare(a.tanggal) || a.nomor_sesi - b.nomor_sesi)
+}
+
+export async function listSesiByTanggal(kelasId: string, tanggal: string): Promise<SesiNgaji[]> {
+  const all = await listSesi(kelasId)
+  return all.filter((s) => s.tanggal === tanggal).sort((a, b) => a.nomor_sesi - b.nomor_sesi)
+}
+
+export function getSesiById(id: string): Promise<SesiNgaji | undefined> {
+  return db.get<SesiNgaji>(STORE.SESI, id)
+}
+
+/**
+ * Membuat sesi baru pada satu tanggal. Nomor sesi otomatis berurutan.
+ * Sesi ganda tidak disengaja dicegah: nomor unik per tanggal dan
+ * keterangan (jika diisi) tidak boleh sama pada tanggal yang sama.
+ */
+export async function createSesi(input: {
+  kelas_id: string
+  tanggal: string
+  keterangan?: string
+  nomor_sesi?: number
+}): Promise<SesiNgaji> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.tanggal)) {
+    throw new Error('Tanggal sesi tidak valid')
+  }
+  const existing = await listSesiByTanggal(input.kelas_id, input.tanggal)
+  const keterangan = (input.keterangan ?? '').trim()
+  if (
+    keterangan &&
+    existing.some((s) => s.keterangan.trim().toLowerCase() === keterangan.toLowerCase())
+  ) {
+    throw new Error('Sesi dengan keterangan yang sama sudah ada pada tanggal ini')
+  }
+  const nomor =
+    input.nomor_sesi ?? (existing.length > 0 ? Math.max(...existing.map((s) => s.nomor_sesi)) + 1 : 1)
+  if (!Number.isInteger(nomor) || nomor < 1) throw new Error('Nomor sesi tidak valid')
+  if (existing.some((s) => s.nomor_sesi === nomor)) {
+    throw new Error(`Sesi nomor ${nomor} sudah ada pada tanggal ini`)
+  }
+
+  const now = nowISO()
+  const sesi: SesiNgaji = {
+    id: uuid(),
+    kelas_id: input.kelas_id,
+    tanggal: input.tanggal,
+    nomor_sesi: nomor,
+    keterangan,
+    created_at: now,
+    updated_at: now,
+  }
+  await db.put(STORE.SESI, sesi)
+  await enqueue('sesi', sesi.id, 'insert', sesi)
+  return sesi
+}
+
+export async function updateSesi(
+  id: string,
+  patch: { keterangan?: string; nomor_sesi?: number }
+): Promise<SesiNgaji> {
+  const existing = await getSesiById(id)
+  if (!existing) throw new Error('Sesi tidak ditemukan')
+  const siblings = (await listSesiByTanggal(existing.kelas_id, existing.tanggal)).filter(
+    (s) => s.id !== id
+  )
+  const keterangan =
+    patch.keterangan !== undefined ? patch.keterangan.trim() : existing.keterangan
+  if (
+    keterangan &&
+    siblings.some((s) => s.keterangan.trim().toLowerCase() === keterangan.toLowerCase())
+  ) {
+    throw new Error('Sesi dengan keterangan yang sama sudah ada pada tanggal ini')
+  }
+  const nomor = patch.nomor_sesi ?? existing.nomor_sesi
+  if (!Number.isInteger(nomor) || nomor < 1) throw new Error('Nomor sesi tidak valid')
+  if (siblings.some((s) => s.nomor_sesi === nomor)) {
+    throw new Error(`Sesi nomor ${nomor} sudah ada pada tanggal ini`)
+  }
+  const updated: SesiNgaji = {
+    ...existing,
+    keterangan,
+    nomor_sesi: nomor,
+    updated_at: nowISO(),
+  }
+  await db.put(STORE.SESI, updated)
+  await enqueue('sesi', id, 'update', updated)
+  return updated
+}
+
+/**
+ * Hapus sesi hanya jika tidak memiliki absensi/setoran.
+ * Riwayat yang masih terhubung tidak boleh hilang tanpa disengaja.
+ */
+export async function deleteSesi(id: string): Promise<void> {
+  const sesi = await getSesiById(id)
+  if (!sesi) return
+  const absensi = (await db.getAll<Absensi>(STORE.ABSENSI)).filter((a) => a.sesi_id === id)
+  const hafalan = (await db.getAll<Hafalan>(STORE.HAFALAN)).filter((h) => h.sesi_id === id)
+  if (absensi.length > 0 || hafalan.length > 0) {
+    throw new Error(
+      `Sesi tidak dapat dihapus: masih memiliki ${absensi.length} absensi dan ${hafalan.length} setoran. ` +
+        'Hapus catatan tersebut terlebih dahulu agar riwayat tidak hilang.'
+    )
+  }
+  await db.delete(STORE.SESI, id)
+  await enqueue('sesi', id, 'delete', { id })
+}
+
+/**
+ * Sesi default untuk sebuah tanggal: sesi bernomor terbesar bila ada,
+ * atau sesi baru "Sesi 1" (keterangan kosong, tidak mengarang kegiatan).
+ */
+export async function ensureSesiForDate(kelas_id: string, tanggal: string): Promise<SesiNgaji> {
+  const existing = await listSesiByTanggal(kelas_id, tanggal)
+  if (existing.length > 0) return existing[existing.length - 1]
+  return createSesi({ kelas_id, tanggal, keterangan: '' })
+}
+
 // === Absensi ===
+
 
 export async function listAbsensi(kelasId: string): Promise<Absensi[]> {
   const all = await db.getAll<Absensi>(STORE.ABSENSI)
@@ -340,9 +615,25 @@ export async function upsertAbsensi(input: {
   tanggal: string
   status: AbsensiStatus
   catatan?: string
+  sesi_id?: string
 }): Promise<Absensi> {
-  const id = `${input.kelas_id}-${input.santri_id}-${input.tanggal}`
-  const existing = await db.get<Absensi>(STORE.ABSENSI, id)
+  // Satu absensi per santri per SESI. Catatan lama tanpa sesi tetap dicari
+  // dengan kunci lama (kelas+santri+tanggal) agar tidak terduplikasi saat diedit.
+  const all = await db.getAll<Absensi>(STORE.ABSENSI)
+  const existing = input.sesi_id
+    ? all.find((a) => a.sesi_id === input.sesi_id && a.santri_id === input.santri_id)
+    : all.find(
+        (a) =>
+          !a.sesi_id &&
+          a.kelas_id === input.kelas_id &&
+          a.santri_id === input.santri_id &&
+          a.tanggal === input.tanggal
+      )
+  const id =
+    existing?.id ??
+    (input.sesi_id
+      ? `${input.kelas_id}-${input.sesi_id}-${input.santri_id}`
+      : `${input.kelas_id}-${input.santri_id}-${input.tanggal}`)
   const record: Absensi = {
     id,
     kelas_id: input.kelas_id,
@@ -350,6 +641,7 @@ export async function upsertAbsensi(input: {
     tanggal: input.tanggal,
     status: input.status,
     catatan: input.catatan,
+    sesi_id: input.sesi_id ?? existing?.sesi_id,
     created_at: existing?.created_at ?? nowISO(),
   }
   await db.put(STORE.ABSENSI, record)
@@ -381,8 +673,30 @@ export async function createHafalan(input: {
   ayat_akhir: number
   penilaian: Penilaian
   catatan?: string
+  sesi_id?: string
 }): Promise<Hafalan> {
-  const record: Hafalan = { id: uuid(), created_at: nowISO(), ...input, nama_surah: input.nama_surah.trim() }
+  const namaSurah = input.nama_surah.trim()
+  // Cegah setoran identik tercatat dua kali pada sesi (atau tanggal) yang sama.
+  const all = await db.getAll<Hafalan>(STORE.HAFALAN)
+  const duplicate = all.some(
+    (h) =>
+      h.santri_id === input.santri_id &&
+      h.nama_surah.trim().toLowerCase() === namaSurah.toLowerCase() &&
+      h.juz === input.juz &&
+      h.ayat_awal === input.ayat_awal &&
+      h.ayat_akhir === input.ayat_akhir &&
+      h.penilaian === input.penilaian &&
+      (input.sesi_id ? h.sesi_id === input.sesi_id : !h.sesi_id && h.tanggal === input.tanggal)
+  )
+  if (duplicate) {
+    throw new Error('Setoran yang sama sudah tercatat pada sesi ini')
+  }
+  const record: Hafalan = {
+    id: uuid(),
+    created_at: nowISO(),
+    ...input,
+    nama_surah: namaSurah,
+  }
   await db.put(STORE.HAFALAN, record)
   await enqueue('hafalan', record.id, 'insert', record)
   return record

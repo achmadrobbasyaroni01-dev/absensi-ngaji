@@ -7,7 +7,7 @@ import { useAuth } from '@/lib/AuthContext'
 import { Alert, Button, Input, Label, Spinner } from '@/components/ui'
 
 export default function LoginPage() {
-  const { user, loading, login } = useAuth()
+  const { user, loading, login, sessionPresent, authError, refresh, logout } = useAuth()
   const router = useRouter()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -52,6 +52,21 @@ export default function LoginPage() {
         </div>
 
         <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-6">
+          {sessionPresent && !user ? (
+            <div className="mb-4">
+              <Alert variant="warning">
+                <p>{authError ?? 'Sesi lokal ditemukan tetapi belum dapat dipulihkan.'}</p>
+                <div className="mt-2 flex gap-3 text-xs font-medium">
+                  <button type="button" onClick={() => void refresh()} className="underline">
+                    Coba Lagi
+                  </button>
+                  <button type="button" onClick={logout} className="underline">
+                    Keluar
+                  </button>
+                </div>
+              </Alert>
+            </div>
+          ) : null}
           <form onSubmit={onSubmit} className="space-y-4">
             {error ? <Alert variant="error">{error}</Alert> : null}
 

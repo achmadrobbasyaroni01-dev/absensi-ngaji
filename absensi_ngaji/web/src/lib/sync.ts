@@ -25,6 +25,7 @@ import type {
   OutboxItem,
   Penilaian,
   Santri,
+  SesiNgaji,
   Target,
   UserRecord,
 } from './types'
@@ -237,11 +238,40 @@ interface SyncContext {
   userId: number | null
   kelasId: number | null
   santriByClient: Map<string, number>
+  sesiByClient: Map<string, number>
+  sesiSchema: boolean
 }
 
 interface Config {
   url: string
   anonKey: string
+}
+
+/**
+ * Tabel sesi_ngaji baru ada setelah migration 20261206 diterapkan.
+ * Probe sekali per sesi; kegagalan jaringan tidak di-cache agar bisa
+ * dicoba lagi saat koneksi pulih.
+ */
+let sesiSchemaAvailable: boolean | null = null
+
+async function hasSesiSchema(config: Config, token: string): Promise<boolean> {
+  if (sesiSchemaAvailable !== null) return sesiSchemaAvailable
+  try {
+    const res = await fetch(`${config.url}/rest/v1/sesi_ngaji?select=id&limit=1`, {
+      headers: headers(config, token),
+    })
+    // Hanya hasil positif yang di-cache: setelah migration diterapkan,
+    // sinkronisasi berikutnya bisa langsung mendeteksi tabel tanpa reload.
+    if (res.ok) sesiSchemaAvailable = true
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+/** Nama tabel cloud untuk sebuah entity outbox (`sesi` -> `sesi_ngaji`). */
+function tableForEntity(entityType: OutboxItem['entity_type']): string {
+  return entityType === 'sesi' ? 'sesi_ngaji' : entityType
 }
 
 function headers(config: Config, token: string): Record<string, string> {
@@ -339,9 +369,10 @@ export async function ensureUserProfile(
 async function deleteByClientId(
   config: Config,
   token: string,
-  table: string,
+  entityType: OutboxItem['entity_type'],
   clientId: string
 ): Promise<void> {
+  const table = tableForEntity(entityType)
   const res = await fetch(
     `${config.url}/rest/v1/${table}?client_id=eq.${encodeURIComponent(clientId)}`,
     { method: 'DELETE', headers: headers(config, token) }
@@ -370,6 +401,8 @@ async function loadContext(
   const userId = users[0]?.id ?? null
   let kelasId: number | null = null
   const santriByClient = new Map<string, number>()
+  const sesiByClient = new Map<string, number>()
+  const sesiSchema = await hasSesiSchema(config, token)
 
   if (userId) {
     const kelas = await selectRows<{ id: number }>(
@@ -389,9 +422,19 @@ async function loadContext(
     for (const row of santri) {
       if (row.client_id) santriByClient.set(row.client_id, row.id)
     }
+    if (sesiSchema) {
+      const sesi = await selectRows<{ id: number; client_id: string | null }>(
+        config,
+        token,
+        `sesi_ngaji?select=id,client_id&kelas_id=eq.${kelasId}`
+      )
+      for (const row of sesi) {
+        if (row.client_id) sesiByClient.set(row.client_id, row.id)
+      }
+    }
   }
 
-  return { userId, kelasId, santriByClient }
+  return { userId, kelasId, santriByClient, sesiByClient, sesiSchema }
 }
 
 async function upsertUser(
@@ -501,6 +544,67 @@ async function resolveSantriId(
   return id
 }
 
+async function upsertSesi(
+  config: Config,
+  token: string,
+  ctx: SyncContext,
+  payload: unknown
+): Promise<void> {
+  if (!ctx.sesiSchema) {
+    throw new Error(
+      'Tabel sesi_ngaji belum ada di Supabase. Terapkan migration 20261206_absensi_ngaji_sesi_ngaji.sql.'
+    )
+  }
+  if (!ctx.kelasId) {
+    throw new Error('Kelas belum tersinkron; sesi menunggu antrean kelas.')
+  }
+  const p = payload as Partial<SesiNgaji>
+  const clientId = String(p.id ?? '')
+  const tanggal = String(p.tanggal ?? '')
+  const nomor = Number(p.nomor_sesi)
+  if (!clientId || !/^\d{4}-\d{2}-\d{2}$/.test(tanggal) || !Number.isInteger(nomor) || nomor < 1) {
+    throw new Error('Payload sesi tidak lengkap')
+  }
+
+  const row = await upsertRow(
+    config,
+    token,
+    'sesi_ngaji',
+    {
+      client_id: clientId,
+      kelas_id: ctx.kelasId,
+      tanggal,
+      nomor_sesi: nomor,
+      keterangan: String(p.keterangan ?? ''),
+      updated_at: p.updated_at ?? new Date().toISOString(),
+    },
+    'client_id'
+  )
+  const id = numberId(row.id)
+  if (id) ctx.sesiByClient.set(clientId, id)
+}
+
+async function resolveSesiId(
+  config: Config,
+  token: string,
+  ctx: SyncContext,
+  clientId: string
+): Promise<number> {
+  const cached = ctx.sesiByClient.get(clientId)
+  if (cached) return cached
+  if (!ctx.kelasId) throw new Error('Kelas belum tersinkron')
+
+  const rows = await selectRows<{ id: number }>(
+    config,
+    token,
+    `sesi_ngaji?select=id&client_id=eq.${encodeURIComponent(clientId)}&kelas_id=eq.${ctx.kelasId}&limit=1`
+  )
+  const id = rows[0]?.id
+  if (!id) throw new Error('Sesi belum tersinkron; tunggu antrean sesi.')
+  ctx.sesiByClient.set(clientId, id)
+  return id
+}
+
 async function pushEntity(
   config: Config,
   token: string,
@@ -510,6 +614,11 @@ async function pushEntity(
 ): Promise<void> {
   if (item.operation === 'delete') {
     await deleteByClientId(config, token, item.entity_type, item.entity_id)
+    return
+  }
+
+  if (item.entity_type === 'sesi') {
+    await upsertSesi(config, token, ctx, item.payload)
     return
   }
 
@@ -537,6 +646,10 @@ async function pushEntity(
   if (item.entity_type === 'absensi') {
     const p = item.payload as Absensi
     const santriId = await resolveSantriId(config, token, ctx, p.santri_id)
+    const sesiId =
+      p.sesi_id && ctx.sesiSchema
+        ? await resolveSesiId(config, token, ctx, p.sesi_id)
+        : null
     await upsertRow(
       config,
       token,
@@ -545,11 +658,14 @@ async function pushEntity(
         client_id: p.id,
         kelas_id: kelasId,
         santri_id: santriId,
+        ...(sesiId ? { sesi_id: sesiId } : {}),
         tanggal: p.tanggal,
         status: p.status,
         catatan: p.catatan ?? null,
       },
-      'kelas_id,santri_id,tanggal'
+      // client_id unik; kunci natural lama (kelas,santri,tanggal) tidak lagi
+      // berlaku setelah satu tanggal boleh memiliki beberapa sesi.
+      'client_id'
     )
     return
   }
@@ -557,6 +673,10 @@ async function pushEntity(
   if (item.entity_type === 'hafalan') {
     const p = item.payload as Hafalan
     const santriId = await resolveSantriId(config, token, ctx, p.santri_id)
+    const sesiId =
+      p.sesi_id && ctx.sesiSchema
+        ? await resolveSesiId(config, token, ctx, p.sesi_id)
+        : null
     await upsertRow(
       config,
       token,
@@ -565,6 +685,7 @@ async function pushEntity(
         client_id: p.id,
         kelas_id: kelasId,
         santri_id: santriId,
+        ...(sesiId ? { sesi_id: sesiId } : {}),
         tanggal: p.tanggal,
         nama_surah: p.nama_surah,
         juz: p.juz,
@@ -808,6 +929,7 @@ interface RemoteAbsensi {
   client_id: string | null
   kelas_id: number
   santri_id: number
+  sesi_id?: number | null
   tanggal: string
   status: string
   catatan: string | null
@@ -818,6 +940,7 @@ interface RemoteHafalan {
   client_id: string | null
   kelas_id: number
   santri_id: number
+  sesi_id?: number | null
   tanggal: string
   nama_surah: string
   juz: number
@@ -826,6 +949,16 @@ interface RemoteHafalan {
   penilaian: string
   catatan: string | null
   created_at?: string | null
+}
+interface RemoteSesi {
+  id: number
+  client_id: string | null
+  kelas_id: number
+  tanggal: string
+  nomor_sesi: number
+  keterangan: string | null
+  created_at?: string | null
+  updated_at?: string | null
 }
 interface RemoteTarget {
   id: number
@@ -951,11 +1084,61 @@ export async function pullFromCloud(): Promise<PullResult> {
     return santriIdMap.get(remoteSantriId) ?? null
   }
 
+  // ---- SESI ----
+  const sesiIdMap = new Map<number, string>() // remote sesi.id -> local sesi id
+  if (ctx.sesiSchema) {
+    const remoteSesi = await selectRows<RemoteSesi>(
+      config, token, `sesi_ngaji?select=*&kelas_id=eq.${kelasServerId}`
+    ).catch(() => [] as RemoteSesi[])
+    const existingSesi = new Map((await db.getAll<SesiNgaji>(STORE.SESI)).map((s) => [s.id, s]))
+
+    for (const rs of remoteSesi) {
+      const tanggal = rs.tanggal.slice(0, 10)
+      const nomor = rs.nomor_sesi ?? 1
+      const kelasLocal = mapKelas(rs.kelas_id)
+      // Sesi historis hasil backfill SQL tidak punya client_id. Petakan ke sesi
+      // legacy lokal yang deterministik agar catatan lama tidak terduplikasi.
+      const legacyMatch = rs.client_id
+        ? undefined
+        : [...existingSesi.values()].find(
+            (s) => s.kelas_id === kelasLocal && s.tanggal === tanggal && s.nomor_sesi === nomor
+          )
+      const localId = rs.client_id ?? legacyMatch?.id ?? `cloud-sesi-${rs.id}`
+      sesiIdMap.set(rs.id, localId)
+      if (pending.has(`sesi:${localId}`)) { skippedPending++; continue }
+      const prev = existingSesi.get(localId)
+      const merged: SesiNgaji = {
+        id: localId,
+        kelas_id: kelasLocal,
+        tanggal,
+        nomor_sesi: nomor,
+        keterangan: rs.keterangan ?? prev?.keterangan ?? '',
+        created_at: prev?.created_at ?? rs.created_at ?? new Date().toISOString(),
+        updated_at: rs.updated_at ?? prev?.updated_at ?? rs.created_at ?? new Date().toISOString(),
+      }
+      await putRaw(STORE.SESI, merged)
+      existingSesi.set(localId, merged)
+      pulled++
+    }
+  }
+
+  const mapSesi = (remoteSesiId: number | null | undefined): string | undefined => {
+    if (remoteSesiId == null) return undefined
+    return sesiIdMap.get(remoteSesiId)
+  }
+
   // ---- ABSENSI ----
   const remoteAbsensi = await selectRows<RemoteAbsensi>(
     config, token, `absensi?select=*&kelas_id=eq.${kelasServerId}`
   ).catch(() => [] as RemoteAbsensi[])
-  const existingAbsensi = new Map((await db.getAll<Absensi>(STORE.ABSENSI)).map((a) => [a.id, a]))
+  const allLocalAbsensi = await db.getAll<Absensi>(STORE.ABSENSI)
+  const existingAbsensi = new Map(allLocalAbsensi.map((a) => [a.id, a]))
+  // Kunci (sesi+santri) untuk mempertahankan ID lama saat data cloud dipetakan.
+  const absensiBySesiSantri = new Map(
+    allLocalAbsensi
+      .filter((a) => a.sesi_id)
+      .map((a) => [`${a.sesi_id}|${a.santri_id}`, a] as const)
+  )
   const ABSENSI_STATUS_SET = new Set(['HADIR', 'IZIN', 'SAKIT', 'ALFA'])
 
   for (const ra of remoteAbsensi) {
@@ -963,7 +1146,13 @@ export async function pullFromCloud(): Promise<PullResult> {
     const santriLocal = mapSantri(ra.santri_id)
     if (!santriLocal) continue // santri belum terpetakan; biarkan untuk pull berikutnya
     const tanggal = ra.tanggal.slice(0, 10)
-    const localId = `${kelasLocal}-${santriLocal}-${tanggal}`
+    const sesiLocal = mapSesi(ra.sesi_id)
+    const matched = sesiLocal ? absensiBySesiSantri.get(`${sesiLocal}|${santriLocal}`) : undefined
+    const localId =
+      matched?.id ??
+      (sesiLocal
+        ? `${kelasLocal}-${sesiLocal}-${santriLocal}`
+        : `${kelasLocal}-${santriLocal}-${tanggal}`)
     if (pending.has(`absensi:${localId}`)) { skippedPending++; continue }
     const prev = existingAbsensi.get(localId)
     const status = (ABSENSI_STATUS_SET.has(ra.status) ? ra.status : 'HADIR') as AbsensiStatus
@@ -974,9 +1163,12 @@ export async function pullFromCloud(): Promise<PullResult> {
       tanggal,
       status,
       catatan: ra.catatan ?? undefined,
+      sesi_id: sesiLocal ?? prev?.sesi_id,
       created_at: prev?.created_at ?? ra.created_at ?? new Date().toISOString(),
     }
     await putRaw(STORE.ABSENSI, merged)
+    existingAbsensi.set(localId, merged)
+    if (merged.sesi_id) absensiBySesiSantri.set(`${merged.sesi_id}|${santriLocal}`, merged)
     pulled++
   }
 
@@ -1005,6 +1197,7 @@ export async function pullFromCloud(): Promise<PullResult> {
       ayat_akhir: rh.ayat_akhir,
       penilaian: (PENILAIAN_SET.has(rh.penilaian) ? rh.penilaian : 'BARU') as Penilaian,
       catatan: rh.catatan ?? undefined,
+      sesi_id: mapSesi(rh.sesi_id) ?? prev?.sesi_id,
       created_at: prev?.created_at ?? rh.created_at ?? new Date().toISOString(),
     }
     await putRaw(STORE.HAFALAN, merged)

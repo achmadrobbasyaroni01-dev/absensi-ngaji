@@ -20,7 +20,7 @@ export function localBackupKey(username: string): string {
 }
 
 async function snapshotBackupData(): Promise<Record<string, unknown[]>> {
-  const stores = [STORE.USERS, STORE.KELAS, STORE.SANTRI, STORE.ABSENSI, STORE.HAFALAN, STORE.TARGET, STORE.OUTBOX]
+  const stores = [STORE.USERS, STORE.KELAS, STORE.SANTRI, STORE.SESI, STORE.ABSENSI, STORE.HAFALAN, STORE.TARGET, STORE.OUTBOX]
   const data: Record<string, unknown[]> = {}
   for (const store of stores) {
     try {

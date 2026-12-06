@@ -9,7 +9,7 @@
  * - `/supabase-test` (server-rendered berisi info sesi user): TIDAK di-cache.
  * - Data aplikasi disimpan di IndexedDB, bukan Cache Storage API.
  */
-const CACHE = 'absensi-ngaji-v3'
+const CACHE = 'absensi-ngaji-v4'
 const PRECACHE = ['/login', '/icons/Icon-192.png', '/icons/Icon-512.png']
 
 // Rute server-rendered yang bisa berisi data pribadi user — jangan simpan di cache.
@@ -99,14 +99,16 @@ self.addEventListener('fetch', (event) => {
           return response
         })
         .catch(async () => {
+          // Hanya sajikan respons tersimpan untuk URL yang SAMA.
+          // Menyajikan shell rute lain (khususnya /login) membuat halaman login
+          // langsung me-redirect ke dashboard dan menghasilkan loop
+          // login <-> dashboard saat berpindah menu.
           const cached = await caches.match(request)
           if (cached) return cached
-          const shell = await caches.match('/login')
-          if (shell) return shell
-          return new Response('Offline. Buka aplikasi sekali saat online untuk menyimpan cache.', {
-            status: 503,
-            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-          })
+          return new Response(
+            '<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sedang offline</title></head><body style="font-family:system-ui,sans-serif;padding:24px;color:#111827"><h1 style="font-size:18px">Sedang offline</h1><p style="font-size:14px;color:#4b5563">Halaman ini belum tersimpan di perangkat. Buka aplikasi sekali saat online, lalu coba lagi.</p></body></html>',
+            { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+          )
         })
     )
     return

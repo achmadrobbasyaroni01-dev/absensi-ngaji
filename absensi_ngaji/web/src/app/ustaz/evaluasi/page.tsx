@@ -2,17 +2,22 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useAuth } from '@/lib/AuthContext'
-import { countUniqueAyat, listAbsensi, listHafalan, listSantri, listTarget } from '@/lib/db'
-import type { Absensi, Hafalan, Santri, Target } from '@/lib/types'
+import { countUniqueAyat, listAbsensi, listHafalan, listSantri, listSesi, listTarget } from '@/lib/db'
+import type { Absensi, Hafalan, Santri, SesiNgaji, Target } from '@/lib/types'
+import { ABSENSI_LABEL, PENILAIAN_LABEL } from '@/lib/types'
+import { sesiLabel } from '@/lib/sesi'
 import {
   buildAbsensiTable,
   buildHafalanTable,
+  exportToCSV,
   exportToExcel,
   exportToPDF,
   type ExportTable,
 } from '@/lib/export-utils'
+import { buildSessionRangeRows } from '@/lib/sesi'
 import { formatTanggalIndonesia, todayISO } from '@/lib/utils'
 import {
+  Badge,
   Button,
   Card,
   CardContent,
@@ -22,6 +27,7 @@ import {
   Input,
   Label,
   PageHeader,
+  Select,
   Spinner,
 } from '@/components/ui'
 import { SearchableSantriSelector } from '@/components/SearchableSantriSelector'
@@ -49,22 +55,26 @@ export default function EvaluasiPage() {
   const [absensi, setAbsensi] = useState<Absensi[]>([])
   const [hafalan, setHafalan] = useState<Hafalan[]>([])
   const [targets, setTargets] = useState<Target[]>([])
+  const [sesiList, setSesiList] = useState<SesiNgaji[]>([])
   const [from, setFrom] = useState(firstOfMonth())
   const [to, setTo] = useState(todayISO())
   const [santriFilter, setSantriFilter] = useState('ALL')
+  const [sesiFilter, setSesiFilter] = useState('ALL')
 
   const reload = useCallback(async () => {
     if (!user) return
-    const [s, a, h, t] = await Promise.all([
+    const [s, a, h, t, sesi] = await Promise.all([
       listSantri(user.kelasId),
       listAbsensi(user.kelasId),
       listHafalan(user.kelasId),
       listTarget(user.kelasId),
+      listSesi(user.kelasId),
     ])
     setSantri(s)
     setAbsensi(a)
     setHafalan(h)
     setTargets(t)
+    setSesiList(sesi)
     setLoading(false)
   }, [user])
 
@@ -73,21 +83,30 @@ export default function EvaluasiPage() {
   }, [reload])
 
   const santriMap = useMemo(() => new Map(santri.map((s) => [s.id, s])), [santri])
+  const sesiMap = useMemo(() => new Map(sesiList.map((s) => [s.id, s])), [sesiList])
 
   const filteredAbsensi = useMemo(
     () =>
       absensi.filter(
-        (a) => a.tanggal >= from && a.tanggal <= to && (santriFilter === 'ALL' || a.santri_id === santriFilter)
+        (a) =>
+          a.tanggal >= from &&
+          a.tanggal <= to &&
+          (santriFilter === 'ALL' || a.santri_id === santriFilter) &&
+          (sesiFilter === 'ALL' || a.sesi_id === sesiFilter)
       ),
-    [absensi, from, to, santriFilter]
+    [absensi, from, to, santriFilter, sesiFilter]
   )
 
   const filteredHafalan = useMemo(
     () =>
       hafalan.filter(
-        (h) => h.tanggal >= from && h.tanggal <= to && (santriFilter === 'ALL' || h.santri_id === santriFilter)
+        (h) =>
+          h.tanggal >= from &&
+          h.tanggal <= to &&
+          (santriFilter === 'ALL' || h.santri_id === santriFilter) &&
+          (sesiFilter === 'ALL' || h.sesi_id === sesiFilter)
       ),
-    [hafalan, from, to, santriFilter]
+    [hafalan, from, to, santriFilter, sesiFilter]
   )
 
   const rows = useMemo<SummaryRow[]>(() => {
@@ -133,15 +152,37 @@ export default function EvaluasiPage() {
   }
 
   function handleExportAbsensi(kind: 'pdf' | 'excel') {
-    const table = buildAbsensiTable(filteredAbsensi, santriMap, `Laporan Absensi (${rangeLabel})`)
+    const table = buildAbsensiTable(filteredAbsensi, santriMap, `Laporan Absensi (${rangeLabel})`, sesiMap)
     if (kind === 'pdf') exportToPDF(table, 'evaluasi-absensi')
     else exportToExcel(table, 'evaluasi-absensi')
   }
 
   function handleExportHafalan(kind: 'pdf' | 'excel') {
-    const table = buildHafalanTable(filteredHafalan, santriMap, `Laporan Hafalan (${rangeLabel})`)
+    const table = buildHafalanTable(filteredHafalan, santriMap, `Laporan Hafalan (${rangeLabel})`, sesiMap)
     if (kind === 'pdf') exportToPDF(table, 'evaluasi-hafalan')
     else exportToExcel(table, 'evaluasi-hafalan')
+  }
+
+  function handleExportCSV() {
+    const usedSesi = new Set(
+      [...filteredAbsensi.map((a) => a.sesi_id), ...filteredHafalan.map((h) => h.sesi_id)].filter(
+        (id): id is string => Boolean(id)
+      )
+    )
+    const hasFilter = santriFilter !== 'ALL' || sesiFilter !== 'ALL'
+    const sesiForCsv = sesiList.filter(
+      (s) =>
+        s.tanggal >= from &&
+        s.tanggal <= to &&
+        (!hasFilter || usedSesi.has(s.id))
+    )
+    const rows = buildSessionRangeRows(from, to, {
+      sesi: sesiForCsv,
+      absensi: filteredAbsensi,
+      hafalan: filteredHafalan,
+      santriMap,
+    })
+    exportToCSV(rows, `rekap-sesi-${from}_${to}`)
   }
 
   if (loading) return <Spinner label="Memuat evaluasi..." />
@@ -153,6 +194,7 @@ export default function EvaluasiPage() {
         description="Rekap kehadiran, hafalan, dan capaian per santri."
         actions={
           <>
+            <Button size="sm" variant="outline" onClick={handleExportCSV} disabled={filteredAbsensi.length === 0 && filteredHafalan.length === 0}>CSV</Button>
             <Button size="sm" variant="outline" onClick={() => handleExportSummary('pdf')} disabled={rows.length === 0}>PDF</Button>
             <Button size="sm" variant="outline" onClick={() => handleExportSummary('excel')} disabled={rows.length === 0}>Excel</Button>
           </>
@@ -160,7 +202,7 @@ export default function EvaluasiPage() {
       />
 
       <Card className="mb-4">
-        <CardContent className="grid grid-cols-1 gap-3 pt-4 sm:grid-cols-3">
+        <CardContent className="grid grid-cols-1 gap-3 pt-4 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <Label htmlFor="from">Dari Tanggal</Label>
             <Input id="from" type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
@@ -180,6 +222,19 @@ export default function EvaluasiPage() {
                 allOption
                 placeholder="Cari nama santri..."
               />
+            </div>
+            <div>
+              <Label htmlFor="sesiFilter">Sesi</Label>
+              <Select id="sesiFilter" value={sesiFilter} onChange={(e) => setSesiFilter(e.target.value)}>
+                <option value="ALL">Semua sesi</option>
+                {[...sesiList]
+                  .sort((a, b) => b.tanggal.localeCompare(a.tanggal) || a.nomor_sesi - b.nomor_sesi)
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {formatTanggalIndonesia(s.tanggal)} · {sesiLabel(s)}
+                    </option>
+                  ))}
+              </Select>
             </div>
         </CardContent>
       </Card>
@@ -238,6 +293,86 @@ export default function EvaluasiPage() {
               </ul>
             </>
           )}
+        </CardContent>
+      </Card>
+
+      <Card className="mb-4">
+        <CardHeader>
+          <CardTitle>Riwayat Detail (rentang &amp; filter aktif)</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div>
+              <p className="mb-2 text-sm font-medium text-gray-700">
+                Absensi ({filteredAbsensi.length})
+              </p>
+              {filteredAbsensi.length === 0 ? (
+                <p className="text-xs text-gray-500">Tidak ada catatan absensi.</p>
+              ) : (
+                <ul className="max-h-80 space-y-2 overflow-y-auto pr-1">
+                  {filteredAbsensi.map((a) => (
+                    <li key={a.id} className="rounded-lg border border-gray-200 p-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-gray-900">
+                          {santriMap.get(a.santri_id)?.nama ?? '-'}
+                        </span>
+                        <Badge
+                          color={
+                            a.status === 'HADIR'
+                              ? 'green'
+                              : a.status === 'IZIN'
+                                ? 'yellow'
+                                : a.status === 'SAKIT'
+                                  ? 'blue'
+                                  : 'red'
+                          }
+                        >
+                          {ABSENSI_LABEL[a.status]}
+                        </Badge>
+                      </div>
+                      <p className="mt-1 text-gray-500">
+                        {formatTanggalIndonesia(a.tanggal)} ·{' '}
+                        {a.sesi_id && sesiMap.get(a.sesi_id)
+                          ? sesiLabel(sesiMap.get(a.sesi_id))
+                          : 'Tanpa Sesi'}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div>
+              <p className="mb-2 text-sm font-medium text-gray-700">
+                Setoran Hafalan ({filteredHafalan.length})
+              </p>
+              {filteredHafalan.length === 0 ? (
+                <p className="text-xs text-gray-500">Tidak ada catatan setoran.</p>
+              ) : (
+                <ul className="max-h-80 space-y-2 overflow-y-auto pr-1">
+                  {filteredHafalan.map((h) => (
+                    <li key={h.id} className="rounded-lg border border-gray-200 p-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-gray-900">
+                          {santriMap.get(h.santri_id)?.nama ?? '-'}
+                        </span>
+                        <Badge color={h.penilaian === 'LANCAR' ? 'green' : h.penilaian === 'PERLU_DIULANG' ? 'yellow' : 'blue'}>
+                          {PENILAIAN_LABEL[h.penilaian]}
+                        </Badge>
+                      </div>
+                      <p className="mt-1 text-gray-500">
+                        {formatTanggalIndonesia(h.tanggal)} ·{' '}
+                        {h.sesi_id && sesiMap.get(h.sesi_id) ? sesiLabel(sesiMap.get(h.sesi_id)) : 'Tanpa Sesi'}
+                      </p>
+                      <p className="mt-1 text-gray-600">
+                        {h.nama_surah} · Juz {h.juz} · Ayat {h.ayat_awal}-{h.ayat_akhir}
+                        {h.catatan ? ` · ${h.catatan}` : ''}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
         </CardContent>
       </Card>
 
