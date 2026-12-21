@@ -1,9 +1,9 @@
 import { PGlite } from '@electric-sql/pglite'
 import { readFileSync } from 'node:fs'
 
-const MIGRATION = 'D:/kuliah/Pemograman Beriorentas Objek/absensi_ngaji/supabase/migrations/20261203_absensi_ngaji_initial_schema.sql'
-const MIGRATION_2 = 'D:/kuliah/Pemograman Beriorentas Objek/absensi_ngaji/supabase/migrations/20261205_absensi_ngaji_santri_soft_delete.sql'
-const MIGRATION_3 = 'D:/kuliah/Pemograman Beriorentas Objek/absensi_ngaji/supabase/migrations/20261206_absensi_ngaji_sesi_ngaji.sql'
+const MIGRATION = new URL('../supabase/migrations/20261203_absensi_ngaji_initial_schema.sql', import.meta.url)
+const MIGRATION_2 = new URL('../supabase/migrations/20261205_absensi_ngaji_santri_soft_delete.sql', import.meta.url)
+const MIGRATION_3 = new URL('../supabase/migrations/20261206_absensi_ngaji_sesi_ngaji.sql', import.meta.url)
 // PGlite tidak menyertakan pgcrypto; schema tidak memakai fungsi pgcrypto.
 const sql = readFileSync(MIGRATION, 'utf8').replace(/create extension if not exists pgcrypto;/i, '')
 const sql2 = readFileSync(MIGRATION_2, 'utf8')

@@ -30,10 +30,10 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
+# env files (kredensial lokal tidak pernah di-commit; template tetap di-commit)
 .env*
-# staging credentials lokal (jangan pernah di-commit)
-.env.staging.local
+!.env.example
+!.env.staging.example
 
 # vercel
 .vercel
@@ -46,3 +46,13 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# internal development notes & artifacts (bukan bagian pengumpulan)
+/docs/
+/AGENTS.md
+/opencode.json
+/LAPORAN_AUDIT_PROYEK.md
+/test-output.txt
+/foto-makalah/
+/foto-makalah.zip
+/.playwright-mcp/
